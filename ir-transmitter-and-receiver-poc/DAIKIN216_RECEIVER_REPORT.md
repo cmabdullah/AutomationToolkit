@@ -447,8 +447,9 @@ An IR receiver module alone cannot transmit. The sketch assumes an IR LED driven
 power and signal wiring for a packaged transmitter module depends on that module.
 
 The power endpoint controls power only. The separate temperature endpoint in section 16 supports absolute setpoints
-and one-degree increases/decreases. REST changes to mode, fan, and swing are not implemented; those settings can
-currently be learned from the physical remote or changed in the compiled startup state.
+and one-degree increases/decreases. The fan endpoint in section 17 supports Low, Medium, High, and Auto speed.
+REST changes to operating mode and swing are not implemented; those settings can currently be learned from the
+physical remote or changed in the compiled startup state.
 No authentication is implemented, so clients with network access to the endpoint can send commands.
 
 The temperature endpoint is specified in section 16. The existing power endpoint retains its request format and
@@ -478,7 +479,8 @@ Verified from the two supplied messages:
 - The first eight bytes reproduce the old repeated 64-bit value exactly.
 
 The sketch with the POST endpoint compiles for the generic ESP32-S3 target with ESP32 core 3.3.12 and
-IRremoteESP8266 2.9.0. With temperature support it uses 1,224,825 bytes (93%) of the selected 1,310,720-byte application partition and
+IRremoteESP8266 2.9.0. With temperature and fan support it uses 1,226,021 bytes (93%) of the selected 1,310,720-byte
+application partition and
 47,800 bytes (14%) of dynamic memory. Build size can vary with board options.
 
 A native C++ check using the real library and its simulated IR sender verified On, Off, repeated Off, and On again
@@ -765,8 +767,9 @@ no side effects, existing power control still works, and documentation distingui
 
 ### Completed verification
 
-- ESP32-S3 compilation passed: 1,224,825 bytes of application storage (93%) and 47,800 bytes of dynamic memory (14%).
-- **108 host handler checks passed.** The test runner extracts the current power and temperature handlers directly
+- ESP32-S3 compilation passed: 1,226,021 bytes of application storage (93%) and 47,800 bytes of dynamic memory (14%).
+- **173 host handler checks passed**, including the fan tests in section 17. The test runner extracts the current power,
+  temperature, and fan handlers directly
   from the sketch, uses the real cJSON 1.7.19 parser and IRremoteESP8266 2.9.0 library, and supplies small host adapters
   for HTTP input/output, Arduino strings, serial logging, and receiver enable/disable calls.
 - Absolute temperature requests in ascending and descending order match all 15 independent captured messages exactly.
@@ -798,3 +801,92 @@ and does not transmit physical IR. The cJSON 1.7.19 source is available from its
 Remaining hardware check: upload the sketch, keep the HX-53 at the confirmed working range, and test absolute and
 relative temperature commands on the AC. The host tests do not exercise the actual Wi-Fi/HTTP transport, electrical
 output, optical range, or appliance response. The firmware has not been uploaded as part of this change.
+
+## 17. Fan-speed API
+
+**Status: implemented and compiled. Upload the updated sketch before calling this endpoint. Physical fan control
+has not been tested as part of this change.**
+
+### Request and supported speeds
+
+Use `POST /ir/ac/fan` with exactly one JSON field, `fan`. It accepts the lowercase names below or their numeric
+library speed values. This changes fan speed, not the operating mode (Cool, Heat, or Fan-only).
+
+| Fan speed | Named request      | Numeric request | Encoded upper four bits of byte 16 |
+|-----------|--------------------|-----------------|------------------------------------|
+| Low       | `{"fan":"low"}`    | `{"fan":1}`     | `3`                                |
+| Medium    | `{"fan":"medium"}` | `{"fan":3}`     | `5`                                |
+| High      | `{"fan":"high"}`   | `{"fan":5}`     | `7`                                |
+| Auto      | `{"fan":"auto"}`   | `{"fan":10}`    | `A`                                |
+
+For example, select Medium:
+
+```sh
+curl --fail-with-body -X POST 'http://192.168.100.15/ir/ac/fan' \
+  -H 'Content-Type: application/json' \
+  -d '{"fan":"medium"}'
+```
+
+Select Auto using its numeric value:
+
+```sh
+curl --fail-with-body -X POST 'http://192.168.100.15/ir/ac/fan' \
+  -H 'Content-Type: application/json' \
+  -d '{"fan":10}'
+```
+
+Replace the value with any supported name or number to select the other speeds. Numeric strings such as `"3"`,
+uppercase names such as `"LOW"`, unsupported numbers (including 2 and 4), booleans, fractions, null, and additional
+or duplicate fields return HTTP 400 without changing state or transmitting. Wrong content type returns 415;
+a body longer than 128 bytes returns 413. Supplying the same speed again retransmits it.
+
+### Response and state preservation
+
+Starting from the user's Low-fan capture (Power Off, Heat, 22°C, vertical direction F), the Medium request returns:
+
+```json
+{
+  "sent": true,
+  "protocol": "DAIKIN216",
+  "power": "off",
+  "temperature": 22,
+  "previousFanSpeed": 1,
+  "fan": "medium",
+  "fanSpeed": 3,
+  "code": "0x0220E004000000060220E00400402C805F0000066000008000063D",
+  "bits": 216
+}
+```
+
+`handleAcFan()` validates the request, calls `daikin.setFan()`, and transmits through the same `transmitAcState()`
+helper
+as power and temperature control. The library changes only the upper four bits of byte 16 and refreshes the checksum.
+It preserves the lower four bits, including the observed vertical-direction codes 1–5 and F.
+
+Power, temperature, operating mode, horizontal swing, and other protocol bytes are preserved. A fan request while
+remembered power is Off remains Off; use `/ir/ac/power` to turn on. If the remembered operating mode is Heat, the
+fan endpoint keeps Heat. Because the library derives Quiet status from its special fan value, selecting one of these
+four regular speeds also makes its readable Quiet label Off.
+
+As with other endpoints, `sent` confirms completion of the transmit routine, not an acknowledgement from the AC.
+`/ir/read` continues to report the last received message. Learned and commanded settings remain in RAM; restarting
+restores the startup state's Auto fan setting.
+
+### Captured-message verification
+
+The four distinct supplied fan captures have Power Off, Heat, 22°C, and vertical direction F:
+
+| Fan    | Byte 16 | Final checksum |
+|--------|---------|----------------|
+| Low    | `3F`    | `1D`           |
+| Medium | `5F`    | `3D`           |
+| High   | `7F`    | `5D`           |
+| Auto   | `AF`    | `8D`           |
+
+Both string and numeric API requests reproduce these complete 27-byte captures exactly. Tests also exercise all four
+speeds with each of the six observed vertical-direction values, confirming those lower bits are never overwritten.
+Every successful test transmission is decoded from the library's simulated pulse output and compared with the
+transmitted bytes. Invalid requests leave the full state and transmission counters unchanged.
+
+The combined power, temperature, and fan suite passes **173 handler checks**. The existing power and temperature
+tests remain part of that run, including checks that those endpoints preserve the selected fan speed.

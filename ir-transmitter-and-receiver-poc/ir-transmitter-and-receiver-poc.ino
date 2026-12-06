@@ -188,6 +188,41 @@ void handleAcTemperature() {
       ",\"code\":\"" + state + "\",\"bits\":216}");
 }
 
+// POST /ir/ac/fan: {"fan":"low"|"medium"|"high"|"auto"}, or fan 1, 3, 5, 10.
+// This controls fan speed, not the AC operating mode (Cool/Heat/Fan-only).
+void handleAcFan() {
+  cJSON* request = readAcRequest();
+  if (request == nullptr) return;
+  const cJSON* fan = cJSON_GetObjectItemCaseSensitive(request, "fan");
+  const char* names[] = {"low", "medium", "high", "auto"};
+  const uint8_t speeds[] = {1, 3, 5, kDaikinFanAuto};
+  const char* fanName = nullptr;
+  uint8_t fanSpeed = 0;
+  for (uint8_t i = 0; i < 4; ++i) {
+    if ((cJSON_IsString(fan) && strcmp(fan->valuestring, names[i]) == 0) ||
+        (cJSON_IsNumber(fan) && fan->valuedouble == speeds[i])) {
+      fanName = names[i];
+      fanSpeed = speeds[i];
+      break;
+    }
+  }
+  cJSON_Delete(request);
+  if (fanName == nullptr) {
+    sendJson(400, "{\"error\":\"fan must be low, medium, high, auto, or numeric 1, 3, 5, 10\"}");
+    return;
+  }
+
+  const uint8_t previousFanSpeed = daikin.getFan();
+  daikin.setFan(fanSpeed);  // Preserves the vertical-direction bits in byte 16.
+  const String state = transmitAcState();
+  sendJson(200, String("{\"sent\":true,\"protocol\":\"DAIKIN216\",\"power\":\"") +
+      (daikin.getPower() ? "on" : "off") +
+      "\",\"temperature\":" + String(daikin.getTemp()) +
+      ",\"previousFanSpeed\":" + String(previousFanSpeed) +
+      ",\"fan\":\"" + fanName + "\",\"fanSpeed\":" + String(daikin.getFan()) +
+      ",\"code\":\"" + state + "\",\"bits\":216}");
+}
+
 // +++ GET /ir/send?protocol=NEC&code=0x20DF10EF&bits=32
 void handleIrSend() {
   String pStr = server.arg("protocol");
@@ -283,6 +318,7 @@ void setup() {
   server.on("/ir/read",          HTTP_GET, handleIrRead);
   server.on("/ir/ac/power",      HTTP_POST, handleAcPower);
   server.on("/ir/ac/temperature", HTTP_POST, handleAcTemperature);
+  server.on("/ir/ac/fan",        HTTP_POST, handleAcFan);
   server.on("/ir/send",          HTTP_GET, handleIrSend);
   server.on("/ir/send-from-api", HTTP_GET, handleSendFromApi);
 
