@@ -8,6 +8,9 @@
 #include <IRsend.h>
 #include <IRutils.h>
 #include <IRac.h>
+#include <ir_Daikin.h>
+#include <cJSON.h>  // Included with the ESP32 core.
+#include <cstring>
 
 const char* ssid = "Abdullah_2.4G";
 const char* pass = "Sabdullah95";
@@ -24,7 +27,17 @@ bool ledOn = false;
 // +++ IR objects
 IRrecv irrecv(kRecvPin, 1024 /*buffer*/, 50 /*timeout ms*/, true /*save raw*/);
 IRsend irsend(kIrLedPin);
+IRDaikin216 daikin(kIrLedPin);
 decode_results results;
+
+// Startup state captured from this remote: Cool, 16C, Auto fan, vertical swing.
+// Preserve the remote's protocol bytes instead of using generic AC defaults.
+const uint8_t kInitialDaikinState[kDaikin216StateLength] = {
+  0x02, 0x20, 0xE0, 0x04, 0x00, 0x00, 0x00, 0x06,
+  0x02, 0x20, 0xE0, 0x04, 0x00, 0x31, 0x20, 0x80,
+  0xAF, 0x00, 0x00, 0x06, 0x60, 0x00, 0x00, 0x80,
+  0x00, 0x06, 0x72
+};
 
 // +++ remember the last code we received
 decode_type_t lastProtocol = decode_type_t::UNKNOWN;
@@ -65,6 +78,60 @@ void handleIrRead() {
   body += "\"bits\":" + String(lastBits);
   body += "}";
   sendJson(200, body);
+}
+
+// POST /ir/ac/power with JSON {"power":"on"} or {"power":"off"}.
+// Changes only power; retains the latest known Daikin settings and protocol bytes.
+void handleAcPower() {
+  String contentType = server.header("Content-Type");
+  const int separator = contentType.indexOf(';');
+  if (separator >= 0) contentType = contentType.substring(0, separator);
+  contentType.trim();
+  if (!contentType.equalsIgnoreCase("application/json")) {
+    sendJson(415, "{\"error\":\"use Content-Type: application/json\"}");
+    return;
+  }
+
+  const String body = server.arg("plain");
+  if (body.length() > 128) {
+    sendJson(413, "{\"error\":\"request body too large\"}");
+    return;
+  }
+  cJSON* request = cJSON_ParseWithLengthOpts(body.c_str(), body.length() + 1,
+                                           nullptr, true);
+  const cJSON* power = cJSON_GetObjectItemCaseSensitive(request, "power");
+  const bool valid = cJSON_IsObject(request) && cJSON_GetArraySize(request) == 1 &&
+      cJSON_IsString(power) &&
+      (strcmp(power->valuestring, "on") == 0 ||
+       strcmp(power->valuestring, "off") == 0);
+  if (!valid) {
+    cJSON_Delete(request);
+    sendJson(400, "{\"error\":\"expected exactly {\\\"power\\\":\\\"on\\\"} or {\\\"power\\\":\\\"off\\\"}\"}");
+    return;
+  }
+  const bool on = strcmp(power->valuestring, "on") == 0;
+  cJSON_Delete(request);
+
+  daikin.setPower(on);
+  // Avoid recording our own transmission as a new remote command.
+  irrecv.disableIRIn();
+  daikin.send();  // Sends all 27 bytes at 38 kHz; getRaw() updates checksums.
+  irrecv.enableIRIn();
+
+  decode_results sent = {};
+  sent.decode_type = decode_type_t::DAIKIN216;
+  sent.bits = kDaikin216Bits;
+  std::memcpy(sent.state, daikin.getRaw(), kDaikin216StateLength);
+  const String state = resultToHexidecimal(&sent);
+  Serial.printf("TX DAIKIN216 state=%s bits=%u\n", state.c_str(), sent.bits);
+  Serial.print("AC: ");
+  Serial.println(daikin.toString());
+  setLed(true);
+
+  // 'sent' describes transmission, not an acknowledgement from the AC.
+  sendJson(200, String("{\"sent\":true,\"protocol\":\"DAIKIN216\",\"power\":\"") +
+      (on ? "on" : "off") + "\",\"temperature\":" + String(daikin.getTemp()) +
+      ",\"code\":\"" + state + "\",\"bits\":216}");
 }
 
 // +++ GET /ir/send?protocol=NEC&code=0x20DF10EF&bits=32
@@ -130,6 +197,8 @@ void setup() {
 
   irrecv.enableIRIn();   // +++ start the receiver
   irsend.begin();        // +++ start the transmitter
+  daikin.begin();
+  daikin.setRaw(kInitialDaikinState);
 
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
@@ -155,7 +224,10 @@ void setup() {
   });
 
   // +++ IR endpoints
+  const char* requestHeaders[] = {"Content-Type"};
+  server.collectHeaders(requestHeaders, 1);
   server.on("/ir/read",          HTTP_GET, handleIrRead);
+  server.on("/ir/ac/power",      HTTP_POST, handleAcPower);
   server.on("/ir/send",          HTTP_GET, handleIrSend);
   server.on("/ir/send-from-api", HTTP_GET, handleSendFromApi);
 
@@ -168,6 +240,11 @@ void loop() {
 
   // +++ continuously decode incoming IR
   if (irrecv.decode(&results)) {
+    if (results.decode_type == decode_type_t::DAIKIN216 &&
+        results.bits == kDaikin216Bits && !results.overflow &&
+        IRDaikin216::validChecksum(results.state, kDaikin216StateLength)) {
+      daikin.setRaw(results.state);
+    }
     lastProtocol = results.decode_type;
     // AC protocols use results.state; results.value is only for short codes.
     lastCode     = resultToHexidecimal(&results);
