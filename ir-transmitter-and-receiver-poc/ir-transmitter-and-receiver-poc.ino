@@ -110,8 +110,35 @@ cJSON* readAcRequest(uint8_t maxFields) {
   return request;
 }
 
+// Shared Cool/Heat settings, retained in RAM across Auto and remote commands.
+// Until a valid manual state is seen, use the startup state's 16C/Auto fan.
+uint8_t rememberedTemperature = kAcMinTemperature;
+uint8_t rememberedFan = kDaikinFanAuto;
+
+void rememberManualSettings() {
+  if (daikin.getMode() == kDaikinAuto) return;
+  const uint8_t temperature = daikin.getTemp();
+  if (temperature >= kAcMinTemperature && temperature <= kAcMaxTemperature)
+    rememberedTemperature = temperature;
+  const uint8_t fan = daikin.getFan();
+  if ((fan >= 1 && fan <= 5) || fan == kDaikinFanAuto || fan == kDaikinFanQuiet)
+    rememberedFan = fan;
+}
+
+// Used only for checksum-validated incoming Daikin states.
+void learnAcState(const uint8_t* state) {
+  rememberManualSettings();
+  daikin.setRaw(state);
+  rememberManualSettings();
+}
+
+String acTemperatureJson() {
+  return daikin.getMode() == kDaikinAuto ? String("null") : String(daikin.getTemp());
+}
+
 // Transmit the remembered state and return its complete hexadecimal message.
 String transmitAcState() {
+  rememberManualSettings();
   // Avoid recording our own transmission as a new remote command.
   irrecv.disableIRIn();
   daikin.send();  // Sends all 27 bytes at 38 kHz; getRaw() updates checksums.
@@ -152,7 +179,7 @@ void handleAcPower() {
 
   // 'sent' describes transmission, not an acknowledgement from the AC.
   sendJson(200, String("{\"sent\":true,\"protocol\":\"DAIKIN216\",\"power\":\"") +
-      (on ? "on" : "off") + "\",\"temperature\":" + String(daikin.getTemp()) +
+      (on ? "on" : "off") + "\",\"temperature\":" + acTemperatureJson() +
       ",\"code\":\"" + state + "\",\"bits\":216}");
 }
 
@@ -176,6 +203,10 @@ void handleAcTemperature() {
   const double target = temperature != nullptr ? value->valuedouble :
       previousTemperature + value->valuedouble;
   cJSON_Delete(request);
+  if (daikin.getMode() == kDaikinAuto) {
+    sendJson(409, "{\"error\":\"select cool or heat before setting temperature\"}");
+    return;
+  }
   if (target < kAcMinTemperature || target > kAcMaxTemperature) {
     sendJson(422, "{\"error\":\"target temperature must be between 16 and 30 C\"}");
     return;
@@ -236,6 +267,10 @@ void handleAcFan() {
     sendJson(400, "{\"error\":\"fan must be low, medium, high, auto, or numeric 1, 3, 5, 10\"}");
     return;
   }
+  if (daikin.getMode() == kDaikinAuto && fanSpeed != kDaikinFanAuto) {
+    sendJson(409, "{\"error\":\"auto mode requires auto fan; select cool or heat for manual fan speed\"}");
+    return;
+  }
 
   const uint8_t previousFanSpeed = daikin.getFan();
   daikin.setFan(fanSpeed);  // Preserves the vertical-direction bits in byte 16.
@@ -250,10 +285,53 @@ void handleAcFan() {
   const uint8_t swingCode = daikin.getRaw()[16] & 0x0F;
   sendJson(200, String("{\"sent\":true,\"protocol\":\"DAIKIN216\",\"power\":\"") +
       (daikin.getPower() ? "on" : "off") +
-      "\",\"temperature\":" + String(daikin.getTemp()) +
+      "\",\"temperature\":" + acTemperatureJson() +
       ",\"previousFanSpeed\":" + String(previousFanSpeed) +
       ",\"fan\":\"" + fanName + "\",\"fanSpeed\":" + String(daikin.getFan()) +
       ",\"swingCode\":" + String(swingCode) +
+      ",\"code\":\"" + state + "\",\"bits\":216}");
+}
+
+// POST /ir/ac/mode: {"mode":"cool"}, {"mode":"heat"}, or {"mode":"auto"}.
+void handleAcMode() {
+  cJSON* request = readAcRequest(1);
+  if (request == nullptr) return;
+  const cJSON* mode = cJSON_GetObjectItemCaseSensitive(request, "mode");
+  const char* names[] = {"cool", "heat", "auto"};
+  const uint8_t values[] = {kDaikinCool, kDaikinHeat, kDaikinAuto};
+  const char* modeName = nullptr;
+  uint8_t modeValue = 0;
+  for (uint8_t i = 0; i < 3; ++i) {
+    if (cJSON_IsString(mode) && strcmp(mode->valuestring, names[i]) == 0) {
+      modeName = names[i];
+      modeValue = values[i];
+      break;
+    }
+  }
+  cJSON_Delete(request);
+  if (modeName == nullptr) {
+    sendJson(400, "{\"error\":\"mode must be cool, heat, or auto\"}");
+    return;
+  }
+
+  const uint8_t previousMode = daikin.getMode();
+  rememberManualSettings();
+  daikin.setMode(modeValue);
+  daikin.setFan(modeValue == kDaikinAuto ? kDaikinFanAuto : rememberedFan);
+  uint8_t raw[kDaikin216StateLength];
+  std::memcpy(raw, daikin.getRaw(), sizeof(raw));
+  // Reproduce this remote's Auto field; it is not a literal 48C setpoint.
+  // Replace the complete byte on exit, clearing E0's high bit as well.
+  raw[14] = modeValue == kDaikinAuto ? 0xE0 : (rememberedTemperature << 1);
+  daikin.setRaw(raw);
+  const String state = transmitAcState();
+  sendJson(200, String("{\"sent\":true,\"protocol\":\"DAIKIN216\",\"power\":\"") +
+      (daikin.getPower() ? "on" : "off") +
+      "\",\"mode\":\"" + modeName + "\",\"modeCode\":" + String(modeValue) +
+      ",\"previousModeCode\":" + String(previousMode) +
+      ",\"temperature\":" + acTemperatureJson() +
+      ",\"fanSpeed\":" + String(daikin.getFan()) +
+      ",\"swingCode\":" + String(static_cast<uint8_t>(daikin.getRaw()[16] & 0x0F)) +
       ",\"code\":\"" + state + "\",\"bits\":216}");
 }
 
@@ -353,6 +431,7 @@ void setup() {
   server.on("/ir/ac/power",      HTTP_POST, handleAcPower);
   server.on("/ir/ac/temperature", HTTP_POST, handleAcTemperature);
   server.on("/ir/ac/fan",        HTTP_POST, handleAcFan);
+  server.on("/ir/ac/mode",       HTTP_POST, handleAcMode);
   server.on("/ir/send",          HTTP_GET, handleIrSend);
   server.on("/ir/send-from-api", HTTP_GET, handleSendFromApi);
 
@@ -368,7 +447,7 @@ void loop() {
     if (results.decode_type == decode_type_t::DAIKIN216 &&
         results.bits == kDaikin216Bits && !results.overflow &&
         IRDaikin216::validChecksum(results.state, kDaikin216StateLength)) {
-      daikin.setRaw(results.state);
+      learnAcState(results.state);
     }
     lastProtocol = results.decode_type;
     // AC protocols use results.state; results.value is only for short codes.

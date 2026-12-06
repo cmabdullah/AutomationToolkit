@@ -448,8 +448,8 @@ power and signal wiring for a packaged transmitter module depends on that module
 
 The power endpoint controls power only. The separate temperature endpoint in section 16 supports absolute setpoints
 and one-degree increases/decreases. The fan endpoint in section 17 supports Low, Medium, High, and Auto speed.
-The fan endpoint also accepts an optional vertical-direction `position` (section 18). REST changes to operating
-mode are not implemented; mode can be learned from the physical remote or changed in the compiled startup state.
+The fan endpoint also accepts an optional vertical-direction `position` (section 18). The mode endpoint supports
+Cool, Heat, and Auto (section 19), including this remote's special Auto temperature field.
 No authentication is implemented, so clients with network access to the endpoint can send commands.
 
 The temperature endpoint is specified in section 16. The existing power endpoint retains its request format and
@@ -695,6 +695,8 @@ message. For example, setting 24°C from the initial 16°C power-on state would 
 | Absolute or calculated target outside 16–30°C    |         422 | None                            |
 
 At 30°C, increasing by 1°C returns HTTP 422. At 16°C, decreasing by 1°C returns HTTP 422.
+While the remembered mode is Auto, valid temperature requests instead return HTTP 409 without changing state or
+transmitting. Select Cool or Heat first (section 19).
 The API does not wrap around or silently clamp. It validates the target as a signed floating-point number before
 converting to `uint8_t`, so large and negative values cannot wrap into the valid range.
 If a learned remote state is outside the API's supported range, an absolute in-range request can recover it; a delta
@@ -840,6 +842,8 @@ Replace the value with any supported name or number to select the other speeds. 
 uppercase names such as `"LOW"`, unsupported numbers (including 2 and 4), booleans, fractions, null, and unknown
 or duplicate fields return HTTP 400 without changing state or transmitting. Wrong content type returns 415;
 a body longer than 128 bytes returns 413. Supplying the same speed again retransmits it.
+In Auto operating mode, selecting a manual fan speed returns HTTP 409. `{"fan":"auto"}` remains available,
+including an optional `position` to control vertical direction. See section 19.
 
 ### Response and state preservation
 
@@ -874,6 +878,8 @@ four regular speeds also makes its readable Quiet label Off.
 As with other endpoints, `sent` confirms completion of the transmit routine, not an acknowledgement from the AC.
 `/ir/read` continues to report the last received message. Learned and commanded settings remain in RAM; restarting
 restores the startup state's Auto fan setting.
+Power and fan responses report `temperature: null` in Auto operating mode; the raw Auto field is not interpreted
+as a literal 48°C setpoint by these APIs.
 
 ### Captured-message verification
 
@@ -891,7 +897,8 @@ speeds with each of the six observed vertical-direction values, confirming those
 Every successful test transmission is decoded from the library's simulated pulse output and compared with the
 transmitted bytes. Invalid requests leave the full state and transmission counters unchanged.
 
-The combined power, temperature, and fan/swing suite passes **257 handler checks**. The existing power and temperature
+The combined power, temperature, fan/swing, and mode suite passes **509 handler checks**. The existing power and
+temperature
 tests remain part of that run, including checks that those endpoints preserve the selected fan speed.
 
 ## 18. Vertical air direction through the fan API
@@ -959,8 +966,96 @@ For example, starting with the supplied On/Heat/22°C/Low state, position 3 prod
 }
 ```
 
-The 257 host checks include exact matches to all six supplied swing captures, repeated selections, all four
+The host checks include exact matches to all six supplied swing captures, repeated selections, all four
 fan speeds with all six directions while power is On and Off, preservation of direction during subsequent
 temperature/power requests, and invalid combined requests that must not mutate state or transmit. Every successful
 simulated waveform decodes back into the expected state. Physical flap behavior and HTTP transport need testing
 after upload; `sent` is not an acknowledgement from the AC.
+
+## 19. Operating-mode API
+
+Use `POST /ir/ac/mode` with exactly one JSON field, `mode`, containing lowercase `cool`, `heat`, or `auto`.
+Upload the updated firmware before using it. These are absolute selections; repeating one sends that state again.
+
+```sh
+curl --fail-with-body -X POST 'http://192.168.100.15/ir/ac/mode' \
+  -H 'Content-Type: application/json' \
+  -d '{"mode":"cool"}'
+```
+
+Replace `cool` with `heat` or `auto` to select those modes. Numeric values, mode 1, `dry`, `fan`, uppercase names,
+wrong types, missing/duplicate/extra fields and malformed JSON return HTTP 400. Wrong content type returns 415;
+bodies longer than 128 bytes return 413. Rejected requests neither modify remembered settings nor transmit IR.
+
+### State transitions and Auto handling
+
+Mode occupies bits 4–6 of byte 13: Auto is 0, Cool is 3, Heat is 4. Bit 0 is power and remains unchanged.
+Every mode request preserves vertical direction, horizontal swing and unrelated protocol bytes. A mode request
+while power is Off keeps it Off; changing mode does not implicitly turn on the AC.
+
+| Target mode | Temperature field                                        | Fan behavior                |
+|-------------|----------------------------------------------------------|-----------------------------|
+| Cool        | Last valid manual temperature, 16–30°C                   | Last valid manual fan speed |
+| Heat        | Last valid manual temperature, 16–30°C                   | Last valid manual fan speed |
+| Auto        | Full byte 14 becomes `E0`, matching the supplied capture | Auto fan (10)               |
+
+Cool and Heat share one remembered temperature/fan pair; they do not have separate per-mode presets. Before
+entering Auto, the sketch remembers valid non-Auto settings. Successful manual API changes update these settings.
+Checksum-validated incoming remote commands also update them; learning an Auto command retains the preceding
+manual settings. A received mode-1 state may contribute its valid temperature/fan values, but mode 1 is not exposed
+as a named API mode. Defaults after restart are 16°C and Auto fan, matching the compiled startup state.
+
+On leaving Auto, the complete temperature byte is restored to the normal encoding. This clears `E0`'s high bit;
+changing only the library's six-bit temperature field would leave that bit behind. Checksums are recalculated and
+one complete DAIKIN216 message is sent. Auto-to-Auto retries do not replace the remembered manual settings.
+
+The meaning of `E0` on the physical appliance is not fully established. This implementation reproduces the user's
+captured Auto field rather than interpreting the library's `48C` label as a temperature. Generic library serial
+descriptions may still show 48C. Mode, power, and fan API responses report `temperature: null` whenever mode is Auto.
+
+To keep API-generated Auto states consistent with the capture:
+
+- Valid absolute/relative temperature requests return HTTP 409 while mode is Auto.
+- Requests for Low, Medium, or High fan return HTTP 409 while mode is Auto.
+- Auto fan and optional flap position remain controllable via `/ir/ac/fan`.
+- Power remains controllable via `/ir/ac/power`.
+- Select Cool or Heat before changing temperature or choosing a manual fan speed.
+
+These restrictions are application policy based on the observed Auto capture, not a claim that every Daikin model
+forbids temperature or manual fan adjustments in Auto. Remote commands are still learned as received.
+
+### Response example
+
+Starting with the supplied Heat/26°C/Low/Power On/direction F state, selecting Auto produces:
+
+```json
+{
+  "sent": true,
+  "protocol": "DAIKIN216",
+  "power": "on",
+  "mode": "auto",
+  "modeCode": 0,
+  "previousModeCode": 4,
+  "temperature": null,
+  "fanSpeed": 10,
+  "swingCode": 15,
+  "code": "0x0220E004000000060220E0040001E080AF00000660000080000602",
+  "bits": 216
+}
+```
+
+Selecting Heat again restores 26°C and Low fan, reproducing
+`0x0220E004000000060220E004004134803F00000660000080000626`.
+If Cool/28°C/Medium was the last manual state instead, leaving Auto for Cool reproduces
+`0x0220E004000000060220E004003138805F0000066000008000063A`.
+
+### Verification and limits
+
+The combined suite passes 509 handler checks. New coverage includes all nine mode transitions with both power
+states and all six captured vertical directions, exact Heat/Auto/Cool capture comparisons, Auto retries, remote
+learning, startup fallback, manual updates followed by Auto round trips, Auto restrictions, nullable temperatures,
+and invalid requests preserving both message bytes and remembered settings. Successful simulated IR waveforms
+are decoded using the real library and checked against the transmitted state and checksums.
+
+This does not verify appliance behavior or heating capability. Firmware upload and physical AC testing remain
+necessary; `sent` indicates the transmit routine completed and is not an AC acknowledgement.
