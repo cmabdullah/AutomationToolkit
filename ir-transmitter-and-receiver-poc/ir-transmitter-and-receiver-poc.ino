@@ -7,6 +7,7 @@
 #include <IRrecv.h>
 #include <IRsend.h>
 #include <IRutils.h>
+#include <IRac.h>
 
 const char* ssid = "Abdullah_2.4G";
 const char* pass = "Sabdullah95";
@@ -27,7 +28,8 @@ decode_results results;
 
 // +++ remember the last code we received
 decode_type_t lastProtocol = decode_type_t::UNKNOWN;
-uint64_t      lastCode      = 0;
+// Keep the full hexadecimal message, including AC states longer than 64 bits.
+String        lastCode      = "0x0";
 uint16_t      lastBits      = 0;
 
 void setLed(bool on) {
@@ -59,7 +61,7 @@ bool sendIr(decode_type_t protocol, uint64_t code, uint16_t bits) {
 void handleIrRead() {
   String body = "{";
   body += "\"protocol\":\"" + typeToString(lastProtocol) + "\",";
-  body += "\"code\":\"0x" + uint64ToString(lastCode, 16) + "\",";
+  body += "\"code\":\"" + lastCode + "\",";
   body += "\"bits\":" + String(lastBits);
   body += "}";
   sendJson(200, body);
@@ -167,10 +169,19 @@ void loop() {
   // +++ continuously decode incoming IR
   if (irrecv.decode(&results)) {
     lastProtocol = results.decode_type;
-    lastCode     = results.value;
+    // AC protocols use results.state; results.value is only for short codes.
+    lastCode     = resultToHexidecimal(&results);
     lastBits     = results.bits;
-    Serial.printf("RX %s  code=0x%llX  bits=%u\n",
-                  typeToString(lastProtocol).c_str(), lastCode, lastBits);
+    Serial.printf("RX %s  %s=%s  bits=%u\n",
+                  typeToString(lastProtocol).c_str(),
+                  lastProtocol == decode_type_t::UNKNOWN ? "hash" :
+                      (hasACState(lastProtocol) ? "state" : "code"),
+                  lastCode.c_str(), lastBits);
+    const String acDescription = IRAcUtils::resultAcToString(&results);
+    if (acDescription.length()) {
+      Serial.print("AC: ");
+      Serial.println(acDescription);
+    }
     irrecv.resume();   // ready for the next code
   }
 }
