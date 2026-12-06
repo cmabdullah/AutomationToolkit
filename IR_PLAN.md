@@ -4,8 +4,7 @@ A detailed plan to extend the existing `api-call.ino` WiFi web server so the boa
 
 1. **Read** IR signals from an IR receiver module (decode remote-control codes).
 2. **Transmit** IR signals through an IR LED (re-emit captured codes or arbitrary codes).
-3. **Transmit codes that come from an API** — either an external caller POSTs a code to the ESP32, or the ESP32 fetches
-   a code from a remote API and blasts it.
+3. **Transmit codes that come from an API** — an external caller supplies a code to the ESP32 through `/ir/send`.
 
 > Current board assumption: **ESP32-S3** (your `RGB_PIN 48` onboard WS2812 confirms S3). Pin numbers below are S3-safe.
 > If you are on a plain ESP32 (WROOM), see the note in [Pin selection](#pin-selection).
@@ -130,7 +129,6 @@ Below is the full modified sketch. New/changed parts are marked with `// +++`.
 ```cpp
 #include <WiFi.h>
 #include <WebServer.h>
-#include <HTTPClient.h>          // +++ for fetching codes from an external API
 
 // +++ IR libraries
 #include <IRremoteESP8266.h>
@@ -217,39 +215,6 @@ void handleIrSend() {
            "\",\"bits\":" + String(bits) + "}");
 }
 
-// +++ GET /ir/send-from-api  -> ESP32 fetches a code from a remote API, then transmits it.
-// Expects the API to return JSON like: {"protocol":"NEC","code":"0x20DF10EF","bits":32}
-void handleSendFromApi() {
-  const char* apiUrl = "http://your-api.example.com/next-ir-code";  // <-- set this
-
-  if (WiFi.status() != WL_CONNECTED) { sendJson(503, "{\"error\":\"wifi down\"}"); return; }
-
-  HTTPClient http;
-  http.begin(apiUrl);
-  int httpCode = http.GET();
-  if (httpCode != 200) {
-    http.end();
-    sendJson(502, "{\"error\":\"api http " + String(httpCode) + "\"}");
-    return;
-  }
-  String payload = http.getString();
-  http.end();
-
-  // --- minimal manual parse (or use ArduinoJson for robustness) ---
-  // Example assumes the fields exist; replace with ArduinoJson in production.
-  // For now we re-use the query parser by pulling substrings:
-  int pc = payload.indexOf("\"code\":\"");
-  if (pc < 0) { sendJson(502, "{\"error\":\"bad api payload\"}"); return; }
-  int cs = pc + 8;
-  int ce = payload.indexOf('"', cs);
-  String cStr = payload.substring(cs, ce);
-  uint64_t code = strtoull(cStr.c_str(), nullptr, 0);
-
-  bool ok = sendIr(decode_type_t::NEC, code, 32);   // adjust protocol/bits parsing as needed
-  sendJson(ok ? 200 : 400, String("{\"sent\":") + (ok ? "true" : "false") +
-                           ",\"code\":\"" + cStr + "\"}");
-}
-
 void setup() {
   Serial.begin(115200);
   delay(2000);
@@ -285,7 +250,6 @@ void setup() {
   // +++ IR endpoints
   server.on("/ir/read",          HTTP_GET, handleIrRead);
   server.on("/ir/send",          HTTP_GET, handleIrSend);
-  server.on("/ir/send-from-api", HTTP_GET, handleSendFromApi);
 
   server.begin();
   Serial.println("Ready for requests");
@@ -313,8 +277,6 @@ void loop() {
 - `irsend.send(protocol, code, bits)` handles all "simple" protocols (NEC, Sony, RC5, Samsung, LG, …).
   Air-conditioner ("state-based") protocols need a byte array and are intentionally out of scope for the simple
   endpoints.
-- The manual JSON parse in `handleSendFromApi()` is deliberately minimal. For anything real, add **ArduinoJson** (
-  `bblanchon/ArduinoJson`) and parse `protocol`, `code`, `bits` properly.
 
 ---
 
@@ -326,7 +288,6 @@ void loop() {
 | GET    | `/led?state=on\|off` | `/led?state=on`                                 | Toggle onboard LED (existing)                           |
 | GET    | `/ir/read`           | `/ir/read`                                      | Last received IR code                                   |
 | GET    | `/ir/send`           | `/ir/send?protocol=NEC&code=0x20DF10EF&bits=32` | Transmit a code you supply                              |
-| GET    | `/ir/send-from-api`  | `/ir/send-from-api`                             | ESP32 fetches a code from a remote API and transmits it |
 
 **Capture-then-replay flow:**
 
@@ -341,17 +302,10 @@ curl "http://<esp32-ip>/ir/send?protocol=NEC&code=0x20DF10EF&bits=32"
 
 ---
 
-## 8. The two "API" directions
+## 8. Send commands from your backend
 
-Your requirement *"IR value can come from an API that needs to be transmitted"* can mean either direction. Both are
-covered:
-
-**A. External caller → ESP32 (push).** Your app/server calls `GET /ir/send?...` on the ESP32. The ESP32 is the server;
-the code to transmit arrives in the query string. Simplest; use when your backend decides when to blast.
-
-**B. ESP32 → remote API (pull).** The ESP32 calls out to your API with `HTTPClient` (`/ir/send-from-api`), receives the
-code, and transmits it. Use when the ESP32 should poll for "what should I send next." You can also move this into
-`loop()` on a timer (e.g. every 5 s with `millis()`) instead of triggering it via an endpoint.
+Your app/server calls `GET /ir/send?...` on the ESP32 with the protocol, code and bit count.
+The ESP32 receives the request and transmits the supplied code.
 
 ---
 
@@ -364,7 +318,7 @@ code, and transmits it. Use when the ESP32 should poll for "what should I send n
    LED flashes green on success.
 4. **Can't see IR light?** Phone cameras (especially the front camera) can see 940 nm IR — point the IR LED at your
    phone camera and watch for a faint purple flash while sending.
-5. **Hook up the API** (`handleSendFromApi` URL, or have your backend hit `/ir/send`).
+5. **Hook up your backend** to call `/ir/send` with a captured code.
 
 ---
 

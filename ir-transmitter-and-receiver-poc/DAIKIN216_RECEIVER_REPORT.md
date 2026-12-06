@@ -368,7 +368,7 @@ it. Restarting the board clears this saved result. There is no message history o
 implementation.
 
 The existing `/ir/send` endpoint accepts a `uint64_t` code and rejects state-based AC protocols. It cannot replay this
-27-byte state. `/ir/send-from-api` also uses a short numeric code and currently sends NEC with 32 bits.
+27-byte state.
 
 The new `POST /ir/ac/power` endpoint supports Daikin216 power control using the complete state. It calls
 `IRDaikin216::setPower()` and `send()`, which update the power bit and recalculate both checksums. It does not use

@@ -1,6 +1,5 @@
 #include <WiFi.h>
 #include <WebServer.h>
-#include <HTTPClient.h>          // +++ for fetching codes from an external API
 
 // +++ IR libraries
 #include <IRremoteESP8266.h>
@@ -357,39 +356,6 @@ void handleIrSend() {
            "\",\"bits\":" + String(bits) + "}");
 }
 
-// +++ GET /ir/send-from-api  -> ESP32 fetches a code from a remote API, then transmits it.
-// Expects the API to return JSON like: {"protocol":"NEC","code":"0x20DF10EF","bits":32}
-void handleSendFromApi() {
-  const char* apiUrl = "http://your-api.example.com/next-ir-code";  // <-- set this
-
-  if (WiFi.status() != WL_CONNECTED) { sendJson(503, "{\"error\":\"wifi down\"}"); return; }
-
-  HTTPClient http;
-  http.begin(apiUrl);
-  int httpCode = http.GET();
-  if (httpCode != 200) {
-    http.end();
-    sendJson(502, "{\"error\":\"api http " + String(httpCode) + "\"}");
-    return;
-  }
-  String payload = http.getString();
-  http.end();
-
-  // --- minimal manual parse (or use ArduinoJson for robustness) ---
-  // Example assumes the fields exist; replace with ArduinoJson in production.
-  // For now we re-use the query parser by pulling substrings:
-  int pc = payload.indexOf("\"code\":\"");
-  if (pc < 0) { sendJson(502, "{\"error\":\"bad api payload\"}"); return; }
-  int cs = pc + 8;
-  int ce = payload.indexOf('"', cs);
-  String cStr = payload.substring(cs, ce);
-  uint64_t code = strtoull(cStr.c_str(), nullptr, 0);
-
-  bool ok = sendIr(decode_type_t::NEC, code, 32);   // adjust protocol/bits parsing as needed
-  sendJson(ok ? 200 : 400, String("{\"sent\":") + (ok ? "true" : "false") +
-                           ",\"code\":\"" + cStr + "\"}");
-}
-
 void setup() {
   Serial.begin(115200);
   delay(2000);
@@ -433,7 +399,6 @@ void setup() {
   server.on("/ir/ac/fan",        HTTP_POST, handleAcFan);
   server.on("/ir/ac/mode",       HTTP_POST, handleAcMode);
   server.on("/ir/send",          HTTP_GET, handleIrSend);
-  server.on("/ir/send-from-api", HTTP_GET, handleSendFromApi);
 
   server.begin();
   Serial.println("Ready for requests");

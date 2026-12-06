@@ -16,9 +16,8 @@ For protocol analysis and hardware context, see [DAIKIN216_RECEIVER_REPORT.md](D
 8. [Last received IR message](#8-last-received-ir-message)
 9. [LED status and control](#9-led-status-and-control)
 10. [Generic short-code transmission](#10-generic-short-code-transmission)
-11. [Fetch and transmit from an upstream API](#11-fetch-and-transmit-from-an-upstream-api)
-12. [Errors](#12-errors)
-13. [Response fields and verification](#13-response-fields-and-verification)
+11. [Errors](#11-errors)
+12. [Response fields and verification](#12-response-fields-and-verification)
 
 ## 1. Connection and conventions
 
@@ -78,7 +77,6 @@ simulated IR output; they are not HTTP responses collected from a live device.
 | POST   | `/ir/ac/fan`         | JSON `fan`, optional `position`           | Set fan speed and optionally vertical direction                   |
 | POST   | `/ir/ac/mode`        | JSON `mode`                               | Select Cool, Heat or Auto                                         |
 | GET    | `/ir/send`           | Query `code`, optional `protocol`, `bits` | Transmit a short integer IR command                               |
-| GET    | `/ir/send-from-api`  | None                                      | Fetch an upstream code and send NEC/32; placeholder configuration |
 
 There is no `/ac/fan` alias, separate swing endpoint, combined AC-state POST, horizontal-swing API, or AC-state GET.
 Wrong paths/methods use the WebServer's default routing behavior; the sketch does not define a custom JSON error
@@ -2236,7 +2234,7 @@ HTTP 200:
 ```
 
 A successful AC transmission sets this LED flag On; it is not automatically turned Off after a timed blink.
-A generic `/ir/send` request sets the flag according to its success. `/ir/send-from-api` does not explicitly change it.
+A generic `/ir/send` request sets the flag according to its success.
 A missing or different `state` returns HTTP 400:
 
 ```json
@@ -2336,52 +2334,7 @@ HTTP 400:
 
 Use `/ir/ac/*` for this AC. This route cannot accept the full captured DAIKIN216 hex state or raw timing arrays.
 
-## 11. Fetch and transmit from an upstream API
-
-```sh
-curl --fail-with-body -sS "$BASE_URL/ir/send-from-api"
-```
-
-**Registered but requires configuration.** The firmware currently fetches
-`http://your-api.example.com/next-ir-code`, a placeholder hardcoded in the sketch. This URL is not configurable via
-request parameters. Change it and upload firmware to use this route with a real upstream service.
-
-The implementation always sends **NEC, 32 bits**. It extracts only the code string using a substring search;
-upstream `protocol` and `bits` fields are ignored. The parser requires the exact substring `"code":"` with no
-whitespace between the key, colon and opening quote. For example, this compact upstream response works:
-
-```json
-{
-  "protocol": "NEC",
-  "code": "0x20DF10EF",
-  "bits": 32
-}
-```
-
-A formatted `"code": "0x20DF10EF"` does not match. This is not a general JSON parser or a Daikin-state replay API.
-
-HTTP 200 after a configured upstream supplies a usable code and the sender reports success:
-
-```json
-{
-  "sent": true,
-  "code": "0x20DF10EF"
-}
-```
-
-The code string is echoed as received. If the send dispatcher returns false, HTTP 400 uses the same shape with
-`sent:false`. Other responses:
-
-| HTTP status | Example JSON                  | Meaning                                                  |
-|-------------|-------------------------------|----------------------------------------------------------|
-| 503         | `{"error":"wifi down"}`       | Wi-Fi check failed inside handler                        |
-| 502         | `{"error":"api http 404"}`    | Upstream returned a non-200 HTTP code                    |
-| 502         | `{"error":"api http -1"}`     | Example HTTPClient transport error; actual number varies |
-| 502         | `{"error":"bad api payload"}` | Exact code substring was not found                       |
-
-If the device cannot be reached over Wi-Fi, curl may fail at the network level before any JSON response is possible.
-
-## 12. Errors
+## 11. Errors
 
 AC POST validation occurs before changing state/transmitting. Rejected AC requests preserve both the full remembered
 message and saved manual settings. HTTP error responses contain an `error` string. `curl -i` shows status and body;
@@ -2583,7 +2536,7 @@ HTTP **400**:
 }
 ```
 
-## 13. Response fields and verification
+## 12. Response fields and verification
 
 Fields are endpoint-specific; do not expect every field in every response.
 
@@ -2618,4 +2571,4 @@ real cJSON parser and IRremoteESP8266 library. Each simulated transmitted wavefo
 state with valid checksums. These checks do not test Wi-Fi/HTTP transport, optical range or physical AC behavior.
 
 Additional GET-route and error examples were checked against the handler source. Generic protocol send branches
-are build-dependent. The upstream-fetch route remains a configured-placeholder feature as described in section 11.
+are build-dependent.
