@@ -23,12 +23,17 @@ internally consistent with those checks; it does not establish that the AC recei
 The earlier repeated value, `0x600000004E02002`, came from reading only the first eight bytes through `results.value`.
 Those bytes are identical in both captures. The power field is later in the message.
 
+Subsequent captures cover every integer temperature from 16°C to 30°C with power on and other settings unchanged.
+They confirm that the temperature field changes in byte 14, with a corresponding checksum change in byte 26.
+Section 15 records these observations; section 16 describes the implemented temperature API and verification.
+**Temperature API support is implemented and compiled. Upload the updated sketch to use it on the ESP32.**
+
 ## 2. Original observations
 
 ### Power Off
 
 ```text
-RX DAIKIN216  state=0x0220E004000000060220E00400303880AF00000660000080000689  bits=216
+RX DAIKIN216  state=0x 02 20 E0 04 00 00 00 06 02 20 E0 04 00 30 38 80 AF 00 00 06 60 00 00 80 00 06 89  bits=216
 AC: Power: Off, Mode: 3 (Cool), Temp: 28C, Fan: 10 (Auto), Swing(H): Off, Swing(V): On, Quiet: Off, Powerful: Off
 ```
 
@@ -270,7 +275,8 @@ blocking Wi-Fi wait finishes.
 
 ### Processing a captured signal
 
-The receive block formats and prints messages as follows (the additional Daikin learning step is described in section 10):
+The receive block formats and prints messages as follows (the additional Daikin learning step is described in section
+10):
 
 ```cpp
 if (irrecv.decode(&results)) {
@@ -440,9 +446,13 @@ GPIO 5 drives the transmitter. Connect a suitable IR LED driver/transmitter with
 An IR receiver module alone cannot transmit. The sketch assumes an IR LED driven through a transistor;
 power and signal wiring for a packaged transmitter module depends on that module.
 
-This endpoint controls power only. REST changes to temperature, mode, fan, and swing are not implemented.
-Those settings can currently be learned from the physical remote or changed in the compiled startup state.
+The power endpoint controls power only. The separate temperature endpoint in section 16 supports absolute setpoints
+and one-degree increases/decreases. REST changes to mode, fan, and swing are not implemented; those settings can
+currently be learned from the physical remote or changed in the compiled startup state.
 No authentication is implemented, so clients with network access to the endpoint can send commands.
+
+The temperature endpoint is specified in section 16. The existing power endpoint retains its request format and
+successful response fields.
 
 ## 11. Interpreting UNKNOWN captures
 
@@ -468,7 +478,7 @@ Verified from the two supplied messages:
 - The first eight bytes reproduce the old repeated 64-bit value exactly.
 
 The sketch with the POST endpoint compiles for the generic ESP32-S3 target with ESP32 core 3.3.12 and
-IRremoteESP8266 2.9.0. It uses 1,222,805 bytes (93%) of the selected 1,310,720-byte application partition and
+IRremoteESP8266 2.9.0. With temperature support it uses 1,224,825 bytes (93%) of the selected 1,310,720-byte application partition and
 47,800 bytes (14%) of dynamic memory. Build size can vary with board options.
 
 A native C++ check using the real library and its simulated IR sender verified On, Off, repeated Off, and On again
@@ -479,6 +489,10 @@ it does not test the physical transmitter, the deployed HTTP handler, or AC resp
 Not established by these logs: exact remote model, measured optical waveform, actual room temperature, whether the AC
 heard the remote, whether the AC changed state, or the meaning of every unmapped byte. `DAIKIN216` is the library's
 protocol classification.
+
+Subsequent hardware observation: the user confirmed that REST power commands operate the AC when the HX-53 transmitter
+is close to it. This demonstrates working power control at that tested distance. Limited optical output or alignment
+is a plausible explanation for the remaining range issue; the circuit and optical output have not been measured.
 
 ## 13. Reproduce the byte comparison
 
@@ -524,3 +538,263 @@ equivalents:
   `IRAcUtils::resultAcToString` and the Daikin216 branch.
 - [Project sketch](./ir-transmitter-and-receiver-poc.ino): initialization, receive loop, HTTP read handler, and current
   transmission limits.
+
+## 15. Temperature capture analysis: 16–30°C
+
+### Observed settings and changing bytes
+
+The supplied temperature sequence decreases from 30°C through 16°C, followed by another identical 16°C capture.
+The user reports testing temperature increases and decreases. Every supplied temperature message decodes as Power On,
+Cool, Auto fan, horizontal swing Off, vertical swing On, Quiet Off, and Powerful Off.
+
+Compared with the 16°C message, only bytes 14 and 26 vary across this supplied temperature sequence:
+
+| Target °C | Byte 14: temperature | Byte 26: checksum |
+|----------:|----------------------|-------------------|
+|        30 | `3C`                 | `8E`              |
+|        29 | `3A`                 | `8C`              |
+|        28 | `38`                 | `8A`              |
+|        27 | `36`                 | `88`              |
+|        26 | `34`                 | `86`              |
+|        25 | `32`                 | `84`              |
+|        24 | `30`                 | `82`              |
+|        23 | `2E`                 | `80`              |
+|        22 | `2C`                 | `7E`              |
+|        21 | `2A`                 | `7C`              |
+|        20 | `28`                 | `7A`              |
+|        19 | `26`                 | `78`              |
+|        18 | `24`                 | `76`              |
+|        17 | `22`                 | `74`              |
+|        16 | `20`                 | `72`              |
+
+All these messages have this exact shared layout, where `TT` and `CC` are the two columns above:
+
+```text
+02 20 E0 04 00 00 00 06 02 20 E0 04 00 31 TT 80 AF 00 00 06 60 00 00 80 00 06 CC
+```
+
+Every row represents a 27-byte message with valid first and second section checksums. The repeated 16°C reading has
+the same bytes as the preceding 16°C reading; there is no distinct “decrease button” code in these samples.
+
+### Encoding and decoding temperature
+
+The library maps temperature to bits 1–6 of byte 14:
+
+```cpp
+temperatureC = (state[14] >> 1) & 0x3F;
+```
+
+In these captures, the other two bits of that byte are zero, so:
+
+```text
+byte 14 = temperatureC × 2
+
+16°C → 32 decimal → 0x20
+24°C → 48 decimal → 0x30
+30°C → 60 decimal → 0x3C
+```
+
+Increasing the setpoint by 1°C adds 2 to byte 14 and, for these otherwise identical states, adds 2 to the final
+checksum.
+Decreasing it by 1°C subtracts 2. For this particular power-on configuration, the final checksum is
+`(0x52 + 2 × temperatureC) modulo 256`. That formula is only a description of these fixtures: changing other settings
+also changes the checksum. Production code should let the library calculate it from the entire state.
+
+The implemented firmware operation is:
+
+```cpp
+daikin.setTemp(targetTemperature);
+daikin.send();
+```
+
+The installed `setTemp()` implementation writes the named temperature field while preserving neighboring bits.
+`send()` calls `getRaw()`, which recalculates checksums before transmission. A separate hardcoded message for every
+temperature is unnecessary.
+
+The API enforces the **16–30°C range observed for this remote**, rather than relying on the library's broader
+generic Daikin limits or its automatic clamping. These captures are for Cool mode; they do not establish how the AC
+interprets setpoints in every other operating mode.
+
+## 16. Temperature API implementation and usage
+
+**Status: implemented in the sketch, with compilation and host integration checks passing. Upload the updated firmware
+before using these requests. Temperature control has not yet been verified on the physical AC.**
+
+### API contract
+
+`POST /ir/ac/temperature` accepts exactly one of the following JSON objects:
+
+| Operation                   | Request body         | Behavior                                             |
+|-----------------------------|----------------------|------------------------------------------------------|
+| Set an absolute temperature | `{"temperature":24}` | Set the remembered target to 24°C and transmit       |
+| Increase by 1°C             | `{"delta":1}`        | Add 1°C to the remembered target and transmit        |
+| Decrease by 1°C             | `{"delta":-1}`       | Subtract 1°C from the remembered target and transmit |
+
+The body must contain exactly one property. `temperature` must be a finite numeric integer from 16 through 30.
+`delta` must be the numeric value `1` or `-1`. Reject both properties together, duplicate keys, unknown keys,
+strings, booleans, null, arrays, fractional values, and malformed JSON.
+
+The delta is relative to `daikin.getTemp()`: the last remembered setpoint, updated by a valid received remote state
+or an accepted API command. It is not relative to measured room temperature or an independently queried AC state.
+
+### Curl calls after uploading
+
+Set 24°C:
+
+```sh
+curl --fail-with-body -X POST 'http://192.168.100.15/ir/ac/temperature' \
+  -H 'Content-Type: application/json' \
+  -d '{"temperature":24}'
+```
+
+Increase by 1°C:
+
+```sh
+curl --fail-with-body -X POST 'http://192.168.100.15/ir/ac/temperature' \
+  -H 'Content-Type: application/json' \
+  -d '{"delta":1}'
+```
+
+Decrease by 1°C:
+
+```sh
+curl --fail-with-body -X POST 'http://192.168.100.15/ir/ac/temperature' \
+  -H 'Content-Type: application/json' \
+  -d '{"delta":-1}'
+```
+
+Sending the same absolute setpoint again will retransmit that state. This permits a deliberate retry after a missed
+IR command. A delta request changes the remembered state on every accepted call: retrying `{"delta":1}` can increase
+the target twice. Clients that automatically retry requests should use absolute temperatures.
+
+### Response and boundary behavior
+
+For a valid request, return HTTP 200 with the prior temperature, new temperature, preserved power state, and transmitted
+message. For example, setting 24°C from the initial 16°C power-on state would return:
+
+```json
+{
+  "sent": true,
+  "protocol": "DAIKIN216",
+  "power": "on",
+  "previousTemperature": 16,
+  "temperature": 24,
+  "code": "0x0220E004000000060220E00400313080AF00000660000080000682",
+  "bits": 216
+}
+```
+
+| Condition                                        | HTTP status | Mutation or IR transmission     |
+|--------------------------------------------------|------------:|---------------------------------|
+| Valid request and target                         |         200 | Update temperature and transmit |
+| Invalid JSON, schema, type, or unsupported delta |         400 | None                            |
+| Body longer than 128 bytes                       |         413 | None                            |
+| Content type other than `application/json`       |         415 | None                            |
+| Absolute or calculated target outside 16–30°C    |         422 | None                            |
+
+At 30°C, increasing by 1°C returns HTTP 422. At 16°C, decreasing by 1°C returns HTTP 422.
+The API does not wrap around or silently clamp. It validates the target as a signed floating-point number before
+converting to `uint8_t`, so large and negative values cannot wrap into the valid range.
+If a learned remote state is outside the API's supported range, an absolute in-range request can recover it; a delta
+request is accepted only if its calculated target falls in range.
+
+### State and power behavior
+
+- Preserve power, mode, fan, swing, and all unrelated protocol bits when changing temperature.
+- If remembered power is Off, a temperature request keeps power Off. To turn on, use the existing power endpoint.
+- Retain the current startup state: 16°C, Power On, Cool, Auto fan, vertical swing On. Startup initializes memory
+  without transmitting; a later temperature command transmits that remembered power state. This can turn on an AC
+  that is physically off if the ESP32's remembered power is On.
+- Valid remote captures continue to synchronize the `daikin` object. `UNKNOWN` results must not replace its state.
+- Keep `/ir/read` as the last-received-message endpoint. It will not report commands sent by the API; use the POST
+  response and TX log for those commands.
+- State remains in RAM and resets to the compiled startup capture after reboot. Persistence and a new state-reading
+  endpoint are outside this change.
+- No AC acknowledgement exists. A missed IR transmission can leave remembered state different from the appliance's
+  state. Keep the HX-53 in the position where power commands have been confirmed to work during acceptance testing.
+
+### Implemented firmware changes
+
+1. `kAcMinTemperature` and `kAcMaxTemperature` define the observed limits, 16 and 30.
+2. `readAcRequest()` handles the shared JSON content-type, 128-byte body limit, parsing, and exactly-one-field checks
+   for power and temperature requests. It returns an owned cJSON object or sends an error and returns `nullptr`.
+3. `handleAcTemperature()` validates the selected field's numeric type, finiteness, integrality, and allowed delta.
+   It reads `daikin.getTemp()`, calculates the target, and checks the range before mutating any state.
+4. `daikin.setTemp()` changes only the temperature field. `transmitAcState()` pauses reception, transmits with
+   refreshed checksums, resumes reception, logs the state, sets the status LED, and returns the hexadecimal message.
+   The existing power handler now shares this transmission helper.
+5. The temperature response includes `previousTemperature`, the resulting `temperature`, preserved `power`, and
+   full transmitted `code`. Power responses retain their existing fields.
+6. `setup()` registers `server.on("/ir/ac/temperature", HTTP_POST, handleAcTemperature)`.
+
+Conceptual handler flow:
+
+```text
+Receive POST
+    → validate content type and JSON
+    → read remembered temperature
+    → calculate and validate target
+    → daikin.setTemp(target)
+    → pause receiver
+    → daikin.send() [refresh checksums, transmit 27 bytes]
+    → resume receiver
+    → log and return transmitted state
+```
+
+### Verification coverage and hardware acceptance
+
+1. **Captured-message fixtures:** use all 15 temperatures in section 15 as independent expected messages. Starting
+   from the captured state, call the real library's `setTemp()` and confirm exact 27-byte equality and both checksums.
+   Exercise temperatures in increasing and decreasing order.
+2. **Preserved settings:** confirm that temperature updates preserve byte 13 (power/mode), fan, swing, and all unrelated
+   bytes. Test both power-on and power-off starting states. Only temperature bits and the corresponding checksum
+   may change; loading a different state is a separate operation.
+3. **Waveform simulation:** send generated states with the library's simulated sender and decode the pulse sequences.
+   Confirm Daikin216, 216 bits, and the expected temperature and power.
+4. **API validation:** test absolute 16/24/30, relative changes in both directions, repeated absolute requests,
+   and the two range boundaries. Invalid JSON, extra/duplicate fields, both operations together, strings, booleans,
+   fractional numbers, unsupported deltas, wrong content type, and oversized bodies must never transmit or mutate state.
+5. **Integration:** set a temperature with the remote, then apply an API delta and confirm it uses the learned value.
+   Verify that power POST calls preserve the new temperature, and reboot restores the documented startup state.
+6. **Build and hardware:** compile for ESP32-S3 and check application size. After upload, operate the AC at the known
+   working transmitter distance, verify selected temperatures on the appliance where it exposes them, and compare TX
+   logs with the fixtures. Simulated decoding and HTTP success alone do not establish physical AC response.
+
+Completion means absolute, increase, and decrease calls work over the observed 16–30°C range, invalid requests have
+no side effects, existing power control still works, and documentation distinguishes remembered state from AC feedback.
+
+### Completed verification
+
+- ESP32-S3 compilation passed: 1,224,825 bytes of application storage (93%) and 47,800 bytes of dynamic memory (14%).
+- **108 host handler checks passed.** The test runner extracts the current power and temperature handlers directly
+  from the sketch, uses the real cJSON 1.7.19 parser and IRremoteESP8266 2.9.0 library, and supplies small host adapters
+  for HTTP input/output, Arduino strings, serial logging, and receiver enable/disable calls.
+- Absolute temperature requests in ascending and descending order match all 15 independent captured messages exactly.
+  Relative requests traverse the full range in both directions. A repeated absolute request retransmits the same state.
+- Every successful test transmission is captured by the library's simulated sender and decoded back into the exact
+  expected Daikin216 state with valid checksums.
+- Rejected requests leave all 27 state bytes unchanged and emit no simulated IR signal. Coverage includes both range
+  boundaries, negative/oversized values, non-finite numbers, fractions, wrong types, unknown/duplicate/extra keys,
+  malformed JSON, unsupported deltas, wrong content type, and oversized bodies.
+- Power requests preserve temperature. A temperature update while power is Off preserves Off and matches the supplied
+  28°C Off fixture. Loading a received state before a delta uses that state's temperature; loading the startup state
+  restores 16°C. These are host simulations of state loading, not new physical receiver or reboot tests.
+
+Tests live in [tests/ac_api_test.cpp](../tests/ac_api_test.cpp) and
+[tests/run_ac_api_tests.py](../tests/run_ac_api_tests.py). To reproduce, provide the installed IR library, cJSON 1.7.19
+source, and the directory containing its matching `cJSON.h` (the ESP32 core includes the header):
+
+```sh
+python3 tests/run_ac_api_tests.py \
+  --library "$HOME/Documents/Arduino/libraries/IRremoteESP8266" \
+  --cjson-source /path/to/cJSON.c \
+  --cjson-include /path/to/cjson/include
+```
+
+Run this command from the repository root. It requires `clang`/`clang++` and Python 3, builds in a temporary directory,
+and does not transmit physical IR. The cJSON 1.7.19 source is available from its
+[upstream release](https://github.com/DaveGamble/cJSON/tree/v1.7.19).
+
+Remaining hardware check: upload the sketch, keep the HX-53 at the confirmed working range, and test absolute and
+relative temperature commands on the AC. The host tests do not exercise the actual Wi-Fi/HTTP transport, electrical
+output, optical range, or appliance response. The firmware has not been uploaded as part of this change.

@@ -11,6 +11,7 @@
 #include <ir_Daikin.h>
 #include <cJSON.h>  // Included with the ESP32 core.
 #include <cstring>
+#include <cmath>
 
 const char* ssid = "Abdullah_2.4G";
 const char* pass = "Sabdullah95";
@@ -20,6 +21,8 @@ const char* pass = "Sabdullah95";
 // +++ IR pins
 const uint16_t kRecvPin  = 4;    // IR receiver OUT
 const uint16_t kIrLedPin = 5;    // IR LED (through transistor)
+const uint8_t kAcMinTemperature = 16;
+const uint8_t kAcMaxTemperature = 30;
 
 WebServer server(80);
 bool ledOn = false;
@@ -80,39 +83,34 @@ void handleIrRead() {
   sendJson(200, body);
 }
 
-// POST /ir/ac/power with JSON {"power":"on"} or {"power":"off"}.
-// Changes only power; retains the latest known Daikin settings and protocol bytes.
-void handleAcPower() {
+// Returns an owned JSON object, or sends an error and returns nullptr.
+cJSON* readAcRequest() {
   String contentType = server.header("Content-Type");
   const int separator = contentType.indexOf(';');
   if (separator >= 0) contentType = contentType.substring(0, separator);
   contentType.trim();
   if (!contentType.equalsIgnoreCase("application/json")) {
     sendJson(415, "{\"error\":\"use Content-Type: application/json\"}");
-    return;
+    return nullptr;
   }
 
   const String body = server.arg("plain");
   if (body.length() > 128) {
     sendJson(413, "{\"error\":\"request body too large\"}");
-    return;
+    return nullptr;
   }
   cJSON* request = cJSON_ParseWithLengthOpts(body.c_str(), body.length() + 1,
                                            nullptr, true);
-  const cJSON* power = cJSON_GetObjectItemCaseSensitive(request, "power");
-  const bool valid = cJSON_IsObject(request) && cJSON_GetArraySize(request) == 1 &&
-      cJSON_IsString(power) &&
-      (strcmp(power->valuestring, "on") == 0 ||
-       strcmp(power->valuestring, "off") == 0);
-  if (!valid) {
+  if (!cJSON_IsObject(request) || cJSON_GetArraySize(request) != 1) {
     cJSON_Delete(request);
-    sendJson(400, "{\"error\":\"expected exactly {\\\"power\\\":\\\"on\\\"} or {\\\"power\\\":\\\"off\\\"}\"}");
-    return;
+    sendJson(400, "{\"error\":\"expected a JSON object with exactly one field\"}");
+    return nullptr;
   }
-  const bool on = strcmp(power->valuestring, "on") == 0;
-  cJSON_Delete(request);
+  return request;
+}
 
-  daikin.setPower(on);
+// Transmit the remembered state and return its complete hexadecimal message.
+String transmitAcState() {
   // Avoid recording our own transmission as a new remote command.
   irrecv.disableIRIn();
   daikin.send();  // Sends all 27 bytes at 38 kHz; getRaw() updates checksums.
@@ -127,10 +125,66 @@ void handleAcPower() {
   Serial.print("AC: ");
   Serial.println(daikin.toString());
   setLed(true);
+  return state;
+}
+
+// POST /ir/ac/power with JSON {"power":"on"} or {"power":"off"}.
+// Changes only power; retains the latest known Daikin settings and protocol bytes.
+void handleAcPower() {
+  cJSON* request = readAcRequest();
+  if (request == nullptr) return;
+  const cJSON* power = cJSON_GetObjectItemCaseSensitive(request, "power");
+  const bool valid = cJSON_IsString(power) &&
+      (strcmp(power->valuestring, "on") == 0 ||
+       strcmp(power->valuestring, "off") == 0);
+  if (!valid) {
+    cJSON_Delete(request);
+    sendJson(400, "{\"error\":\"expected exactly {\\\"power\\\":\\\"on\\\"} or {\\\"power\\\":\\\"off\\\"}\"}");
+    return;
+  }
+  const bool on = strcmp(power->valuestring, "on") == 0;
+  cJSON_Delete(request);
+
+  daikin.setPower(on);
+  const String state = transmitAcState();
 
   // 'sent' describes transmission, not an acknowledgement from the AC.
   sendJson(200, String("{\"sent\":true,\"protocol\":\"DAIKIN216\",\"power\":\"") +
       (on ? "on" : "off") + "\",\"temperature\":" + String(daikin.getTemp()) +
+      ",\"code\":\"" + state + "\",\"bits\":216}");
+}
+
+// POST /ir/ac/temperature: {"temperature":24}, {"delta":1}, or {"delta":-1}.
+void handleAcTemperature() {
+  cJSON* request = readAcRequest();
+  if (request == nullptr) return;
+  const cJSON* temperature = cJSON_GetObjectItemCaseSensitive(request, "temperature");
+  const cJSON* delta = cJSON_GetObjectItemCaseSensitive(request, "delta");
+  const cJSON* value = temperature != nullptr ? temperature : delta;
+  if (!cJSON_IsNumber(value) || !std::isfinite(value->valuedouble) ||
+      std::floor(value->valuedouble) != value->valuedouble ||
+      (delta != nullptr && value->valuedouble != 1 && value->valuedouble != -1)) {
+    cJSON_Delete(request);
+    sendJson(400, "{\"error\":\"use an integer temperature or delta of 1 or -1\"}");
+    return;
+  }
+
+  const uint8_t previousTemperature = daikin.getTemp();
+  // Keep the value signed and wide until validation; never truncate or wrap input.
+  const double target = temperature != nullptr ? value->valuedouble :
+      previousTemperature + value->valuedouble;
+  cJSON_Delete(request);
+  if (target < kAcMinTemperature || target > kAcMaxTemperature) {
+    sendJson(422, "{\"error\":\"target temperature must be between 16 and 30 C\"}");
+    return;
+  }
+
+  daikin.setTemp(static_cast<uint8_t>(target));
+  const String state = transmitAcState();
+  sendJson(200, String("{\"sent\":true,\"protocol\":\"DAIKIN216\",\"power\":\"") +
+      (daikin.getPower() ? "on" : "off") +
+      "\",\"previousTemperature\":" + String(previousTemperature) +
+      ",\"temperature\":" + String(daikin.getTemp()) +
       ",\"code\":\"" + state + "\",\"bits\":216}");
 }
 
@@ -228,6 +282,7 @@ void setup() {
   server.collectHeaders(requestHeaders, 1);
   server.on("/ir/read",          HTTP_GET, handleIrRead);
   server.on("/ir/ac/power",      HTTP_POST, handleAcPower);
+  server.on("/ir/ac/temperature", HTTP_POST, handleAcTemperature);
   server.on("/ir/send",          HTTP_GET, handleIrSend);
   server.on("/ir/send-from-api", HTTP_GET, handleSendFromApi);
 
