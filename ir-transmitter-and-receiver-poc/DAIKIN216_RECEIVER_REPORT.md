@@ -448,8 +448,8 @@ power and signal wiring for a packaged transmitter module depends on that module
 
 The power endpoint controls power only. The separate temperature endpoint in section 16 supports absolute setpoints
 and one-degree increases/decreases. The fan endpoint in section 17 supports Low, Medium, High, and Auto speed.
-REST changes to operating mode and swing are not implemented; those settings can currently be learned from the
-physical remote or changed in the compiled startup state.
+The fan endpoint also accepts an optional vertical-direction `position` (section 18). REST changes to operating
+mode are not implemented; mode can be learned from the physical remote or changed in the compiled startup state.
 No authentication is implemented, so clients with network access to the endpoint can send commands.
 
 The temperature endpoint is specified in section 16. The existing power endpoint retains its request format and
@@ -809,7 +809,8 @@ has not been tested as part of this change.**
 
 ### Request and supported speeds
 
-Use `POST /ir/ac/fan` with exactly one JSON field, `fan`. It accepts the lowercase names below or their numeric
+Use `POST /ir/ac/fan` with required field `fan` and optional field `position` (section 18). Fan accepts the lowercase
+names below or their numeric
 library speed values. This changes fan speed, not the operating mode (Cool, Heat, or Fan-only).
 
 | Fan speed | Named request      | Numeric request | Encoded upper four bits of byte 16 |
@@ -836,7 +837,7 @@ curl --fail-with-body -X POST 'http://192.168.100.15/ir/ac/fan' \
 ```
 
 Replace the value with any supported name or number to select the other speeds. Numeric strings such as `"3"`,
-uppercase names such as `"LOW"`, unsupported numbers (including 2 and 4), booleans, fractions, null, and additional
+uppercase names such as `"LOW"`, unsupported numbers (including 2 and 4), booleans, fractions, null, and unknown
 or duplicate fields return HTTP 400 without changing state or transmitting. Wrong content type returns 415;
 a body longer than 128 bytes returns 413. Supplying the same speed again retransmits it.
 
@@ -853,6 +854,7 @@ Starting from the user's Low-fan capture (Power Off, Heat, 22°C, vertical direc
   "previousFanSpeed": 1,
   "fan": "medium",
   "fanSpeed": 3,
+  "swingCode": 15,
   "code": "0x0220E004000000060220E00400402C805F0000066000008000063D",
   "bits": 216
 }
@@ -861,7 +863,8 @@ Starting from the user's Low-fan capture (Power Off, Heat, 22°C, vertical direc
 `handleAcFan()` validates the request, calls `daikin.setFan()`, and transmits through the same `transmitAcState()`
 helper
 as power and temperature control. The library changes only the upper four bits of byte 16 and refreshes the checksum.
-It preserves the lower four bits, including the observed vertical-direction codes 1–5 and F.
+It preserves the lower four bits, including the observed vertical-direction codes 1–5 and F, unless `position`
+is supplied. The response's `swingCode` reports those bits as a decimal number (15 means hexadecimal F).
 
 Power, temperature, operating mode, horizontal swing, and other protocol bytes are preserved. A fan request while
 remembered power is Off remains Off; use `/ir/ac/power` to turn on. If the remembered operating mode is Heat, the
@@ -888,5 +891,76 @@ speeds with each of the six observed vertical-direction values, confirming those
 Every successful test transmission is decoded from the library's simulated pulse output and compared with the
 transmitted bytes. Invalid requests leave the full state and transmission counters unchanged.
 
-The combined power, temperature, and fan suite passes **173 handler checks**. The existing power and temperature
+The combined power, temperature, and fan/swing suite passes **257 handler checks**. The existing power and temperature
 tests remain part of that run, including checks that those endpoints preserve the selected fan speed.
+
+## 18. Vertical air direction through the fan API
+
+The remote cycles the low four bits of byte 16 through `1 → 2 → 3 → 4 → 5 → F → 1`.
+The likely physical behavior is five fixed flap positions followed by continuous automatic vertical swing.
+The captures confirm the codes, but do not establish their physical angles or order from top to bottom. Confirm
+those details by watching the AC flap. `auto` maps to F, the library's swing-on code.
+
+All six readings say `Swing(V): On` because the library formats this four-bit field as a boolean: every nonzero
+value becomes On. That label does not distinguish a fixed position from continuous movement. See the
+[IRDaikin216 implementation](https://github.com/crankyoldgit/IRremoteESP8266/blob/v2.9.0/src/ir_Daikin.cpp).
+The sketch now prints an additional `Swing(V) raw code: 0x3` (for example) on receive and transmit.
+
+| Byte 16, Low fan | Vertical code | Request position | Final checksum in the supplied Heat/22°C/On capture |
+|------------------|---------------|------------------|-----------------------------------------------------|
+| `31`             | `1`           | `1`              | `10`                                                |
+| `32`             | `2`           | `2`              | `11`                                                |
+| `33`             | `3`           | `3`              | `12`                                                |
+| `34`             | `4`           | `4`              | `13`                                                |
+| `35`             | `5`           | `5`              | `14`                                                |
+| `3F`             | `F`           | `"auto"`         | `1E`                                                |
+
+Upload the updated sketch, then select Low fan and position 3:
+
+```sh
+curl --fail-with-body -X POST 'http://192.168.100.15/ir/ac/fan' \
+  -H 'Content-Type: application/json' \
+  -d '{"fan":"low","position":3}'
+```
+
+Select Low fan and automatic swing:
+
+```sh
+curl --fail-with-body -X POST 'http://192.168.100.15/ir/ac/fan' \
+  -H 'Content-Type: application/json' \
+  -d '{"fan":"low","position":"auto"}'
+```
+
+Fan remains required and accepts the names/numbers in section 17. Omit `position` to keep the remembered direction.
+The position must be numeric 1–5 or the exact string `"auto"`; numeric 15, `"3"`, `"off"`, booleans, fractions,
+null, unknown fields and duplicate fields are rejected with HTTP 400. No position-only endpoint or `/ac/fan`
+alias is registered; the URL is `/ir/ac/fan`.
+
+Both fields are validated before changing state. The handler sets the fan bits, replaces only the low four bits
+of byte 16 if requested, and sends one complete 216-bit state with recalculated checksums. It preserves power,
+temperature, operating mode and horizontal swing. It does not cycle through intermediate positions. Repeating
+the same request retransmits the same selection. An Off state remains Off.
+
+The response retains the fan fields and includes `swingCode`: 1–5 for the captured positions, 15 for F.
+For example, starting with the supplied On/Heat/22°C/Low state, position 3 produces:
+
+```json
+{
+  "sent": true,
+  "protocol": "DAIKIN216",
+  "power": "on",
+  "temperature": 22,
+  "previousFanSpeed": 1,
+  "fan": "low",
+  "fanSpeed": 1,
+  "swingCode": 3,
+  "code": "0x0220E004000000060220E00400412C803300000660000080000612",
+  "bits": 216
+}
+```
+
+The 257 host checks include exact matches to all six supplied swing captures, repeated selections, all four
+fan speeds with all six directions while power is On and Off, preservation of direction during subsequent
+temperature/power requests, and invalid combined requests that must not mutate state or transmit. Every successful
+simulated waveform decodes back into the expected state. Physical flap behavior and HTTP transport need testing
+after upload; `sent` is not an acknowledgement from the AC.

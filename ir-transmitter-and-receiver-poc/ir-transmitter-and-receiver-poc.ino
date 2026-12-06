@@ -84,7 +84,7 @@ void handleIrRead() {
 }
 
 // Returns an owned JSON object, or sends an error and returns nullptr.
-cJSON* readAcRequest() {
+cJSON* readAcRequest(uint8_t maxFields) {
   String contentType = server.header("Content-Type");
   const int separator = contentType.indexOf(';');
   if (separator >= 0) contentType = contentType.substring(0, separator);
@@ -101,9 +101,10 @@ cJSON* readAcRequest() {
   }
   cJSON* request = cJSON_ParseWithLengthOpts(body.c_str(), body.length() + 1,
                                            nullptr, true);
-  if (!cJSON_IsObject(request) || cJSON_GetArraySize(request) != 1) {
+  if (!cJSON_IsObject(request) || cJSON_GetArraySize(request) < 1 ||
+      cJSON_GetArraySize(request) > maxFields) {
     cJSON_Delete(request);
-    sendJson(400, "{\"error\":\"expected a JSON object with exactly one field\"}");
+    sendJson(400, "{\"error\":\"expected a JSON object with the supported fields\"}");
     return nullptr;
   }
   return request;
@@ -124,6 +125,7 @@ String transmitAcState() {
   Serial.printf("TX DAIKIN216 state=%s bits=%u\n", state.c_str(), sent.bits);
   Serial.print("AC: ");
   Serial.println(daikin.toString());
+  Serial.printf("Swing(V) raw code: 0x%X\n", sent.state[16] & 0x0F);
   setLed(true);
   return state;
 }
@@ -131,7 +133,7 @@ String transmitAcState() {
 // POST /ir/ac/power with JSON {"power":"on"} or {"power":"off"}.
 // Changes only power; retains the latest known Daikin settings and protocol bytes.
 void handleAcPower() {
-  cJSON* request = readAcRequest();
+  cJSON* request = readAcRequest(1);
   if (request == nullptr) return;
   const cJSON* power = cJSON_GetObjectItemCaseSensitive(request, "power");
   const bool valid = cJSON_IsString(power) &&
@@ -156,7 +158,7 @@ void handleAcPower() {
 
 // POST /ir/ac/temperature: {"temperature":24}, {"delta":1}, or {"delta":-1}.
 void handleAcTemperature() {
-  cJSON* request = readAcRequest();
+  cJSON* request = readAcRequest(1);
   if (request == nullptr) return;
   const cJSON* temperature = cJSON_GetObjectItemCaseSensitive(request, "temperature");
   const cJSON* delta = cJSON_GetObjectItemCaseSensitive(request, "delta");
@@ -190,10 +192,33 @@ void handleAcTemperature() {
 
 // POST /ir/ac/fan: {"fan":"low"|"medium"|"high"|"auto"}, or fan 1, 3, 5, 10.
 // This controls fan speed, not the AC operating mode (Cool/Heat/Fan-only).
+// Optional "position": 1..5 or "auto" selects the captured vertical-direction code.
 void handleAcFan() {
-  cJSON* request = readAcRequest();
+  cJSON* request = readAcRequest(2);
   if (request == nullptr) return;
   const cJSON* fan = cJSON_GetObjectItemCaseSensitive(request, "fan");
+  const cJSON* position = cJSON_GetObjectItemCaseSensitive(request, "position");
+  // Counting recognized fields also rejects duplicate and unknown fields.
+  if (fan == nullptr || cJSON_GetArraySize(request) != (position ? 2 : 1)) {
+    cJSON_Delete(request);
+    sendJson(400, "{\"error\":\"use fan and optional position only, without duplicates\"}");
+    return;
+  }
+  const bool hasPosition = position != nullptr;
+  uint8_t direction = 0;
+  if (hasPosition) {
+    if (cJSON_IsString(position) && strcmp(position->valuestring, "auto") == 0) {
+      direction = 0x0F;
+    } else if (cJSON_IsNumber(position) && position->valuedouble >= 1 &&
+               position->valuedouble <= 5 &&
+               std::floor(position->valuedouble) == position->valuedouble) {
+      direction = static_cast<uint8_t>(position->valuedouble);
+    } else {
+      cJSON_Delete(request);
+      sendJson(400, "{\"error\":\"position must be an integer from 1 to 5 or auto\"}");
+      return;
+    }
+  }
   const char* names[] = {"low", "medium", "high", "auto"};
   const uint8_t speeds[] = {1, 3, 5, kDaikinFanAuto};
   const char* fanName = nullptr;
@@ -214,12 +239,21 @@ void handleAcFan() {
 
   const uint8_t previousFanSpeed = daikin.getFan();
   daikin.setFan(fanSpeed);  // Preserves the vertical-direction bits in byte 16.
+  if (hasPosition) {
+    uint8_t raw[kDaikin216StateLength];
+    std::memcpy(raw, daikin.getRaw(), sizeof(raw));
+    // The library's boolean setter cannot represent captured positions 1..5.
+    raw[16] = (raw[16] & 0xF0) | direction;
+    daikin.setRaw(raw);  // transmitAcState() refreshes the checksum before sending.
+  }
   const String state = transmitAcState();
+  const uint8_t swingCode = daikin.getRaw()[16] & 0x0F;
   sendJson(200, String("{\"sent\":true,\"protocol\":\"DAIKIN216\",\"power\":\"") +
       (daikin.getPower() ? "on" : "off") +
       "\",\"temperature\":" + String(daikin.getTemp()) +
       ",\"previousFanSpeed\":" + String(previousFanSpeed) +
       ",\"fan\":\"" + fanName + "\",\"fanSpeed\":" + String(daikin.getFan()) +
+      ",\"swingCode\":" + String(swingCode) +
       ",\"code\":\"" + state + "\",\"bits\":216}");
 }
 
@@ -349,6 +383,10 @@ void loop() {
     if (acDescription.length()) {
       Serial.print("AC: ");
       Serial.println(acDescription);
+    }
+    if (results.decode_type == decode_type_t::DAIKIN216 &&
+        results.bits == kDaikin216Bits) {
+      Serial.printf("Swing(V) raw code: 0x%X\n", results.state[16] & 0x0F);
     }
     irrecv.resume();   // ready for the next code
   }
